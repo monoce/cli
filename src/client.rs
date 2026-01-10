@@ -1,0 +1,315 @@
+use monoce_common::{Cid, Error, Manifest, Result};
+use serde::{Deserialize, Serialize};
+
+pub struct MonoceClient {
+    endpoint: String,
+    http: reqwest::Client,
+}
+
+fn map_reqwest_err(e: reqwest::Error) -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+}
+
+impl MonoceClient {
+    pub fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    pub async fn allocate_chunks(&self, chunks: &[Cid]) -> Result<AllocationResponse> {
+        let url = format!("{}/api/v1/sessions", self.endpoint);
+        let request = AllocateRequest {
+            chunks: chunks.to_vec(),
+        };
+
+        let response = self
+            .http
+            .post(&url)
+            .json(&request)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?
+            .json::<AllocationResponse>()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        Ok(response)
+    }
+
+    pub async fn upload_chunk(&self, cid: &Cid, data: &[u8], node_addr: &str) -> Result<()> {
+        let url = format!("{}/chunks/{}", node_addr, cid);
+
+        self.http
+            .put(&url)
+            .body(data.to_vec())
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?;
+
+        Ok(())
+    }
+
+    pub async fn commit(&self, session_id: uuid::Uuid, root_cid: Cid, manifest: Manifest) -> Result<CommitResponse> {
+        let url = format!("{}/api/v1/sessions/{}/commit", self.endpoint, session_id);
+        let request = CommitRequest { root_cid, manifest };
+
+        let response = self
+            .http
+            .post(&url)
+            .json(&request)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?
+            .json::<CommitResponse>()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        Ok(response)
+    }
+
+    pub async fn update_namespace(&self, path: &str, root_cid: &Cid) -> Result<()> {
+        let url = format!("{}/api/v1/namespace", self.endpoint);
+        let request = UpdateNamespaceRequest {
+            path: path.to_string(),
+            root_cid: root_cid.clone(),
+        };
+
+        self.http
+            .put(&url)
+            .json(&request)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?;
+
+        Ok(())
+    }
+
+    pub async fn get_namespace(&self, path: &str) -> Result<NamespaceEntry> {
+        let url = format!(
+            "{}/api/v1/namespace/{}",
+            self.endpoint,
+            path.trim_start_matches('/')
+        );
+
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?
+            .json::<NamespaceEntry>()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        Ok(response)
+    }
+
+    pub async fn delete_namespace(&self, path: &str) -> Result<()> {
+        let url = format!(
+            "{}/api/v1/namespace/{}",
+            self.endpoint,
+            path.trim_start_matches('/')
+        );
+
+        self.http
+            .delete(&url)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?;
+
+        Ok(())
+    }
+
+    pub async fn delete_object(&self, cid: &str) -> Result<()> {
+        let url = format!("{}/api/v1/objects/{}", self.endpoint, cid);
+
+        self.http
+            .delete(&url)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?;
+
+        Ok(())
+    }
+
+    pub async fn get_manifest(&self, cid: &str) -> Result<Manifest> {
+        let url = format!("{}/api/v1/objects/{}/manifest", self.endpoint, cid);
+
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?
+            .json::<Manifest>()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        Ok(response)
+    }
+
+    pub async fn get_object_status(&self, cid: &str) -> Result<ObjectStatus> {
+        let url = format!("{}/api/v1/objects/{}/status", self.endpoint, cid);
+
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?
+            .json::<ObjectStatus>()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        Ok(response)
+    }
+
+    pub async fn get_cluster_info(&self) -> Result<ClusterInfo> {
+        let url = format!("{}/api/v1/cluster", self.endpoint);
+
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?
+            .json::<ClusterInfo>()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        Ok(response)
+    }
+
+    pub async fn download_chunk(&self, cid: &str, node_addr: &str) -> Result<bytes::Bytes> {
+        let url = format!("{}/chunks/{}", node_addr, cid);
+
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?
+            .bytes()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        Ok(response)
+    }
+
+    pub async fn get_chunk_locations(&self, cid: &str) -> Result<Vec<String>> {
+        let url = format!("{}/api/v1/chunks/{}/locations", self.endpoint, cid);
+
+        let response = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?
+            .json::<Vec<String>>()
+            .await
+            .map_err(map_reqwest_err)?;
+
+        Ok(response)
+    }
+}
+
+#[derive(Serialize)]
+struct AllocateRequest {
+    chunks: Vec<Cid>,
+}
+
+#[derive(Serialize)]
+struct CommitRequest {
+    root_cid: Cid,
+    manifest: Manifest,
+}
+
+#[derive(Serialize)]
+struct UpdateNamespaceRequest {
+    path: String,
+    root_cid: Cid,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitResponse {
+    pub root_cid: Cid,
+}
+
+#[derive(Deserialize)]
+pub struct AllocationResponse {
+    pub session_id: uuid::Uuid,
+    pub placements: Vec<ChunkPlacement>,
+}
+
+#[derive(Deserialize)]
+pub struct ChunkPlacement {
+    pub chunk_cid: Cid,
+    pub node_addresses: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NamespaceEntry {
+    pub path: String,
+    pub root_cid: Cid,
+    pub version: u64,
+    #[serde(default)]
+    pub children: Vec<NamespaceEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ObjectStatus {
+    pub root_cid: Cid,
+    pub state: String,
+    pub size: u64,
+    pub chunk_count: usize,
+    pub replicas: Vec<ReplicaInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplicaInfo {
+    pub chunk_cid: Cid,
+    pub status: String,
+    pub nodes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClusterInfo {
+    pub cluster_id: String,
+    pub leader: Option<String>,
+    pub members: Vec<MemberInfo>,
+    pub term: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemberInfo {
+    pub node_id: String,
+    pub address: String,
+    pub role: String,
+    pub state: String,
+}

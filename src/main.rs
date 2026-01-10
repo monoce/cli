@@ -1,0 +1,74 @@
+mod commands;
+mod chunker;
+mod client;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "monoce")]
+#[command(about = "Monoce distributed storage CLI")]
+struct Cli {
+    #[arg(long, default_value = "http://localhost:8080")]
+    endpoint: String,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Put {
+        #[arg(help = "Path to file")]
+        path: String,
+        #[arg(long, help = "Target namespace path")]
+        name: Option<String>,
+    },
+    Get {
+        #[arg(help = "CID or namespace path")]
+        target: String,
+        #[arg(short, long, help = "Output path")]
+        output: Option<String>,
+    },
+    Ls {
+        #[arg(default_value = "/")]
+        path: String,
+    },
+    Rm {
+        target: String,
+    },
+    Status {
+        #[arg(help = "CID to check")]
+        cid: String,
+    },
+    Cluster,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    
+    let cli = Cli::parse();
+    
+    match cli.command {
+        Commands::Put { path, name } => {
+            commands::put(&cli.endpoint, &path, name.as_deref()).await?;
+        }
+        Commands::Get { target, output } => {
+            commands::get(&cli.endpoint, &target, output.as_deref()).await?;
+        }
+        Commands::Ls { path } => {
+            commands::ls(&cli.endpoint, &path).await?;
+        }
+        Commands::Rm { target } => {
+            commands::rm(&cli.endpoint, &target).await?;
+        }
+        Commands::Status { cid } => {
+            commands::status(&cli.endpoint, &cid).await?;
+        }
+        Commands::Cluster => {
+            commands::cluster(&cli.endpoint).await?;
+        }
+    }
+
+    Ok(())
+}
