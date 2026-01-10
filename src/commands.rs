@@ -42,6 +42,13 @@ pub async fn put(endpoint: &str, path: &str, name: Option<&str>) -> Result<()> {
             .map(|(chunk, placement)| {
                 let client = MonoceClient::new(endpoint.to_string());
                 async move {
+                    if chunk.cid != placement.chunk_cid {
+                        return Err(monoce_common::Error::CidMismatch {
+                            expected: chunk.cid.to_string(),
+                            actual: placement.chunk_cid.to_string(),
+                        });
+                    }
+
                     for node_addr in &placement.node_addresses {
                         client
                             .upload_chunk(&chunk.cid, &chunk.data, node_addr)
