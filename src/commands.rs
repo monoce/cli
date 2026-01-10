@@ -28,9 +28,11 @@ pub async fn put(endpoint: &str, path: &str, name: Option<&str>) -> Result<()> {
 
     let client = MonoceClient::new(endpoint.to_string());
 
-    let chunk_cids: Vec<Cid> = chunks.iter().map(|c| c.cid.clone()).collect();
+    let chunk_info: Vec<(Cid, u64)> = chunks.iter()
+        .map(|c| (c.cid.clone(), c.size))
+        .collect();
     let allocation = client
-        .allocate_chunks(&chunk_cids)
+        .allocate_chunks(&chunk_info)
         .await
         .context("failed to allocate chunks")?;
 
@@ -42,10 +44,10 @@ pub async fn put(endpoint: &str, path: &str, name: Option<&str>) -> Result<()> {
             .map(|(chunk, placement)| {
                 let client = MonoceClient::new(endpoint.to_string());
                 async move {
-                    if chunk.cid != placement.chunk_cid {
+                    if chunk.cid.to_hex() != placement.chunk_cid {
                         return Err(monoce_common::Error::CidMismatch {
-                            expected: chunk.cid.to_string(),
-                            actual: placement.chunk_cid.to_string(),
+                            expected: chunk.cid.to_hex(),
+                            actual: placement.chunk_cid.clone(),
                         });
                     }
 
@@ -93,19 +95,27 @@ pub async fn put(endpoint: &str, path: &str, name: Option<&str>) -> Result<()> {
     let manifest_bytes = serde_json::to_vec(&manifest)?;
     let root_cid = Cid::from_bytes(&manifest_bytes, Codec::Manifest);
 
+    // Upload manifest as a chunk
+    println!("Uploading manifest...");
+    client
+        .upload_chunk(&root_cid, &manifest_bytes, &endpoint)
+        .await
+        .context("failed to upload manifest chunk")?;
+
     let commit_resp = client
         .commit(allocation.session_id, root_cid.clone(), manifest)
         .await
         .context("failed to commit manifest")?;
 
     println!("Committed: {}", commit_resp.root_cid);
+    println!("Status: {}", commit_resp.status);
 
     if let Some(ns_path) = name {
         client
-            .update_namespace(ns_path, &commit_resp.root_cid)
+            .update_namespace(ns_path, &root_cid)
             .await
             .context("failed to update namespace")?;
-        println!("Namespace updated: {} -> {}", ns_path, commit_resp.root_cid);
+        println!("Namespace updated: {} -> {}", ns_path, root_cid.to_hex());
     }
 
     Ok(())
@@ -122,7 +132,7 @@ pub async fn get(endpoint: &str, target: &str, output: Option<&str>) -> Result<(
             .get_namespace(target)
             .await
             .context("failed to resolve namespace")?;
-        ns.root_cid.to_string()
+        ns.root_cid.to_hex()
     };
 
     println!("Fetching manifest for {}...", root_cid);

@@ -18,10 +18,15 @@ impl MonoceClient {
         }
     }
 
-    pub async fn allocate_chunks(&self, chunks: &[Cid]) -> Result<AllocationResponse> {
+    pub async fn allocate_chunks(&self, chunks: &[(Cid, u64)]) -> Result<AllocationResponse> {
         let url = format!("{}/api/v1/sessions", self.endpoint);
         let request = AllocateRequest {
-            chunks: chunks.to_vec(),
+            chunks: chunks.iter()
+                .map(|(cid, size)| ChunkAllocInfo {
+                    cid: cid.to_hex(),
+                    size: *size,
+                })
+                .collect(),
         };
 
         let response = self
@@ -41,7 +46,11 @@ impl MonoceClient {
     }
 
     pub async fn upload_chunk(&self, cid: &Cid, data: &[u8], node_addr: &str) -> Result<()> {
-        let url = format!("{}/chunks/{}", node_addr, cid);
+        let url = if node_addr.starts_with("http://") || node_addr.starts_with("https://") {
+            format!("{}/api/v1/chunks/{}", node_addr, cid.to_hex())
+        } else {
+            format!("http://{}/api/v1/chunks/{}", node_addr, cid.to_hex())
+        };
 
         self.http
             .put(&url)
@@ -57,7 +66,13 @@ impl MonoceClient {
 
     pub async fn commit(&self, session_id: uuid::Uuid, root_cid: Cid, manifest: Manifest) -> Result<CommitResponse> {
         let url = format!("{}/api/v1/sessions/{}/commit", self.endpoint, session_id);
-        let request = CommitRequest { root_cid, manifest };
+        let chunk_cids: Vec<String> = manifest.chunks.iter()
+            .map(|c| c.chunk_cid.to_hex())
+            .collect();
+        let request = CommitRequest {
+            root_cid: root_cid.to_hex(),
+            chunk_cids,
+        };
 
         let response = self
             .http
@@ -76,10 +91,13 @@ impl MonoceClient {
     }
 
     pub async fn update_namespace(&self, path: &str, root_cid: &Cid) -> Result<()> {
-        let url = format!("{}/api/v1/namespace", self.endpoint);
+        let url = format!(
+            "{}/api/v1/namespace/{}",
+            self.endpoint,
+            path.trim_start_matches('/')
+        );
         let request = UpdateNamespaceRequest {
-            path: path.to_string(),
-            root_cid: root_cid.clone(),
+            root_cid: root_cid.to_hex(),
         };
 
         self.http
@@ -203,7 +221,11 @@ impl MonoceClient {
     }
 
     pub async fn download_chunk(&self, cid: &str, node_addr: &str) -> Result<bytes::Bytes> {
-        let url = format!("{}/chunks/{}", node_addr, cid);
+        let url = if node_addr.starts_with("http://") || node_addr.starts_with("https://") {
+            format!("{}/api/v1/chunks/{}", node_addr, cid)
+        } else {
+            format!("http://{}/api/v1/chunks/{}", node_addr, cid)
+        };
 
         let response = self
             .http
@@ -241,24 +263,30 @@ impl MonoceClient {
 
 #[derive(Serialize)]
 struct AllocateRequest {
-    chunks: Vec<Cid>,
+    chunks: Vec<ChunkAllocInfo>,
+}
+
+#[derive(Serialize)]
+struct ChunkAllocInfo {
+    cid: String,
+    size: u64,
 }
 
 #[derive(Serialize)]
 struct CommitRequest {
-    root_cid: Cid,
-    manifest: Manifest,
+    root_cid: String,
+    chunk_cids: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct UpdateNamespaceRequest {
-    path: String,
-    root_cid: Cid,
+    root_cid: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CommitResponse {
-    pub root_cid: Cid,
+    pub root_cid: String,
+    pub status: String,
 }
 
 #[derive(Deserialize)]
@@ -269,7 +297,7 @@ pub struct AllocationResponse {
 
 #[derive(Deserialize)]
 pub struct ChunkPlacement {
-    pub chunk_cid: Cid,
+    pub chunk_cid: String,
     pub node_addresses: Vec<String>,
 }
 
