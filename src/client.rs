@@ -18,7 +18,7 @@ impl MonoceClient {
         }
     }
 
-    pub async fn allocate_chunks(&self, chunks: &[(Cid, u64)]) -> Result<AllocationResponse> {
+    pub async fn allocate_chunks(&self, chunks: &[(Cid, u64)], replication_factor: u32) -> Result<AllocationResponse> {
         let url = format!("{}/api/v1/sessions", self.endpoint);
         let request = AllocateRequest {
             chunks: chunks.iter()
@@ -27,6 +27,7 @@ impl MonoceClient {
                     size: *size,
                 })
                 .collect(),
+            replication_factor,
         };
 
         let response = self
@@ -55,6 +56,29 @@ impl MonoceClient {
         self.http
             .put(&url)
             .body(data.to_vec())
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?;
+
+        // Register chunk location with gateway
+        self.register_chunk_location(&cid.to_hex(), node_addr).await?;
+
+        Ok(())
+    }
+
+    pub async fn register_chunk_location(&self, cid_hex: &str, node_addr: &str) -> Result<()> {
+        let url = format!("{}/api/v1/chunks/{}/locations", self.endpoint, cid_hex);
+        let node_address = if node_addr.starts_with("http://") || node_addr.starts_with("https://") {
+            node_addr.to_string()
+        } else {
+            format!("http://{}", node_addr)
+        };
+
+        self.http
+            .post(&url)
+            .json(&serde_json::json!({"node_address": node_address}))
             .send()
             .await
             .map_err(map_reqwest_err)?
@@ -264,6 +288,7 @@ impl MonoceClient {
 #[derive(Serialize)]
 struct AllocateRequest {
     chunks: Vec<ChunkAllocInfo>,
+    replication_factor: u32,
 }
 
 #[derive(Serialize)]

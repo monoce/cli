@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::chunker::{Chunker, DEFAULT_CHUNK_SIZE};
 use crate::client::{MonoceClient, NamespaceEntry};
 
-pub async fn put(endpoint: &str, path: &str, name: Option<&str>) -> Result<()> {
+pub async fn put(endpoint: &str, path: &str, name: Option<&str>, replication_factor: u32) -> Result<()> {
     let file = File::open(path).context("failed to open file")?;
     let file_size = file.metadata()?.len();
     let file_name = Path::new(path)
@@ -32,7 +32,7 @@ pub async fn put(endpoint: &str, path: &str, name: Option<&str>) -> Result<()> {
         .map(|c| (c.cid.clone(), c.size))
         .collect();
     let allocation = client
-        .allocate_chunks(&chunk_info)
+        .allocate_chunks(&chunk_info, replication_factor)
         .await
         .context("failed to allocate chunks")?;
 
@@ -155,19 +155,19 @@ pub async fn get(endpoint: &str, target: &str, output: Option<&str>) -> Result<(
     println!("Downloading chunks...");
 
     for (i, chunk_ref) in manifest.chunks.iter().enumerate() {
-        let chunk_cid = chunk_ref.chunk_cid.to_string();
+        let chunk_cid_hex = chunk_ref.chunk_cid.to_hex();
         let locations = client
-            .get_chunk_locations(&chunk_cid)
+            .get_chunk_locations(&chunk_cid_hex)
             .await
             .context("failed to get chunk locations")?;
 
         if locations.is_empty() {
-            anyhow::bail!("no nodes available for chunk {}", chunk_cid);
+            anyhow::bail!("no nodes available for chunk {}", chunk_cid_hex);
         }
 
         let mut downloaded = false;
         for node_addr in &locations {
-            match client.download_chunk(&chunk_cid, node_addr).await {
+            match client.download_chunk(&chunk_cid_hex, node_addr).await {
                 Ok(data) => {
                     writer.write_all(&data)?;
                     downloaded = true;
@@ -180,7 +180,7 @@ pub async fn get(endpoint: &str, target: &str, output: Option<&str>) -> Result<(
         }
 
         if !downloaded {
-            anyhow::bail!("failed to download chunk {} from any node", chunk_cid);
+            anyhow::bail!("failed to download chunk {} from any node", chunk_cid_hex);
         }
 
         print!("\r  [{}/{}] chunks", i + 1, manifest.chunks.len());
