@@ -43,6 +43,26 @@ enum Commands {
         cid: String,
     },
     Cluster,
+    /// Issue API tokens. Requires the gateway's MONOCE_AUTH_SECRET.
+    Token {
+        #[command(subcommand)]
+        action: TokenCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommands {
+    /// Mint a bearer token and print it to stdout.
+    Generate {
+        #[arg(long, help = "Token subject — matched against ACL rule subjects")]
+        subject: String,
+        #[arg(
+            long,
+            default_value = "3600",
+            help = "Lifetime in seconds before the token expires"
+        )]
+        ttl: u64,
+    },
 }
 
 #[tokio::main]
@@ -70,6 +90,11 @@ async fn main() -> anyhow::Result<()> {
         Commands::Cluster => {
             commands::cluster(&cli.endpoint).await?;
         }
+        Commands::Token { action } => match action {
+            TokenCommands::Generate { subject, ttl } => {
+                commands::token_generate(&subject, ttl)?;
+            }
+        },
     }
 
     Ok(())

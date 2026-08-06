@@ -10,14 +10,70 @@ fn map_reqwest_err(e: reqwest::Error) -> Error {
     Error::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
 }
 
+/// Environment variable carrying the bearer token for a secured gateway.
+pub const AUTH_TOKEN_ENV: &str = "MONOCE_AUTH_TOKEN";
+
+/// Turns an authentication or authorization status into an actionable message.
+///
+/// Reqwest's own text for these is "HTTP status client error (401
+/// Unauthorized)", which tells an operator nothing about which knob to turn.
+fn check_status(response: reqwest::Response) -> Result<reqwest::Response> {
+    match response.status() {
+        reqwest::StatusCode::UNAUTHORIZED => Err(Error::Token(format!(
+            "authentication failed (HTTP 401) for {} — the gateway requires a \
+             token. Set {AUTH_TOKEN_ENV}; mint one with \
+             `monoce token generate --subject <name>` using the gateway's \
+             MONOCE_AUTH_SECRET",
+            response.url()
+        ))),
+        reqwest::StatusCode::FORBIDDEN => Err(Error::Token(format!(
+            "not authorized (HTTP 403) for {} — the token is valid but its \
+             subject has no matching rule in the gateway's MONOCE_ACL_FILE",
+            response.url()
+        ))),
+        _ => response.error_for_status().map_err(map_reqwest_err),
+    }
+}
+
 impl MonoceClient {
     pub fn new(endpoint: String) -> Self {
+        // The token is attached once, as a default header, so every request —
+        // including ones added later — carries it. Storage nodes ignore the
+        // header; they are inside the same trust boundary as the gateway.
+        let mut headers = reqwest::header::HeaderMap::new();
+        let token = std::env::var(AUTH_TOKEN_ENV).unwrap_or_default();
+        if !token.trim().is_empty() {
+            match reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim())) {
+                Ok(mut value) => {
+                    // Keeps the credential out of reqwest's debug output.
+                    value.set_sensitive(true);
+                    headers.insert(reqwest::header::AUTHORIZATION, value);
+                }
+                // A token with control characters cannot be sent at all; saying
+                // so beats silently making unauthenticated requests that 401
+                // further downstream.
+                Err(_) => {
+                    eprintln!(
+                        "Warning: {AUTH_TOKEN_ENV} is not a valid HTTP header value and \
+                         was ignored; requests will be unauthenticated"
+                    );
+                }
+            }
+        }
+
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .connect_timeout(std::time::Duration::from_secs(5))
+            .default_headers(headers)
             .build()
             .expect("failed to build HTTP client");
         Self { endpoint, http }
+    }
+
+    /// Sends a request, mapping transport and error statuses to `Error`.
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let response = request.send().await.map_err(map_reqwest_err)?;
+        check_status(response)
     }
 
     pub async fn allocate_chunks(&self, chunks: &[(Cid, u64)], replication_factor: u32) -> Result<AllocationResponse> {
@@ -33,14 +89,8 @@ impl MonoceClient {
         };
 
         let response = self
-            .http
-            .post(&url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?
+            .send(self.http.post(&url).json(&request))
+            .await?
             .json::<AllocationResponse>()
             .await
             .map_err(map_reqwest_err)?;
@@ -55,14 +105,7 @@ impl MonoceClient {
             format!("http://{}/api/v1/chunks/{}", node_addr, cid.to_hex())
         };
 
-        self.http
-            .put(&url)
-            .body(data.to_vec())
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?;
+        self.send(self.http.put(&url).body(data.to_vec())).await?;
 
         // Register chunk location with gateway
         self.register_chunk_location(&cid.to_hex(), node_addr).await?;
@@ -78,29 +121,12 @@ impl MonoceClient {
             format!("http://{}", node_addr)
         };
 
-        self.http
-            .post(&url)
-            .json(&serde_json::json!({"node_address": node_address}))
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?;
-
-        Ok(())
-    }
-
-    pub async fn upload_manifest(&self, cid: &Cid, data: &[u8]) -> Result<()> {
-        let url = format!("{}/api/v1/chunks/{}", self.endpoint, cid.to_hex());
-
-        self.http
-            .put(&url)
-            .body(data.to_vec())
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?;
+        self.send(
+            self.http
+                .post(&url)
+                .json(&serde_json::json!({"node_address": node_address})),
+        )
+        .await?;
 
         Ok(())
     }
@@ -116,14 +142,8 @@ impl MonoceClient {
         };
 
         let response = self
-            .http
-            .post(&url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?
+            .send(self.http.post(&url).json(&request))
+            .await?
             .json::<CommitResponse>()
             .await
             .map_err(map_reqwest_err)?;
@@ -141,14 +161,7 @@ impl MonoceClient {
             root_cid: root_cid.to_hex(),
         };
 
-        self.http
-            .put(&url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?;
+        self.send(self.http.put(&url).json(&request)).await?;
 
         Ok(())
     }
@@ -161,13 +174,8 @@ impl MonoceClient {
         );
 
         let response = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?
+            .send(self.http.get(&url))
+            .await?
             .json::<NamespaceEntry>()
             .await
             .map_err(map_reqwest_err)?;
@@ -182,13 +190,7 @@ impl MonoceClient {
             path.trim_start_matches('/')
         );
 
-        self.http
-            .delete(&url)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?;
+        self.send(self.http.delete(&url)).await?;
 
         Ok(())
     }
@@ -196,46 +198,17 @@ impl MonoceClient {
     pub async fn delete_object(&self, cid: &str) -> Result<()> {
         let url = format!("{}/api/v1/objects/{}", self.endpoint, cid);
 
-        self.http
-            .delete(&url)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?;
+        self.send(self.http.delete(&url)).await?;
 
         Ok(())
-    }
-
-    pub async fn get_manifest(&self, cid: &str) -> Result<Manifest> {
-        let url = format!("{}/api/v1/objects/{}/manifest", self.endpoint, cid);
-
-        let response = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?
-            .json::<Manifest>()
-            .await
-            .map_err(map_reqwest_err)?;
-
-        Ok(response)
     }
 
     pub async fn get_object_status(&self, cid: &str) -> Result<ObjectStatus> {
         let url = format!("{}/api/v1/objects/{}/status", self.endpoint, cid);
 
         let response = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?
+            .send(self.http.get(&url))
+            .await?
             .json::<ObjectStatus>()
             .await
             .map_err(map_reqwest_err)?;
@@ -247,13 +220,8 @@ impl MonoceClient {
         let url = format!("{}/api/v1/cluster", self.endpoint);
 
         let response = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?
+            .send(self.http.get(&url))
+            .await?
             .json::<ClusterInfo>()
             .await
             .map_err(map_reqwest_err)?;
@@ -269,13 +237,8 @@ impl MonoceClient {
         };
 
         let response = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?
+            .send(self.http.get(&url))
+            .await?
             .bytes()
             .await
             .map_err(map_reqwest_err)?;
@@ -287,13 +250,8 @@ impl MonoceClient {
         let url = format!("{}/api/v1/chunks/{}/locations", self.endpoint, cid);
 
         let response = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?
-            .error_for_status()
-            .map_err(map_reqwest_err)?
+            .send(self.http.get(&url))
+            .await?
             .json::<Vec<String>>()
             .await
             .map_err(map_reqwest_err)?;
@@ -343,10 +301,14 @@ pub struct ChunkPlacement {
     pub node_addresses: Vec<String>,
 }
 
+// CIDs arrive as bare 64-char hex on every route of the gateway API, so these
+// are `String`, not `Cid`. `Cid`'s derived `Deserialize` expects the struct form
+// (`{version, algo, codec, digest}`) that only the manifest document uses — its
+// bytes are what hash into the root CID, so that one cannot change.
 #[derive(Debug, Deserialize)]
 pub struct NamespaceEntry {
     pub path: String,
-    pub root_cid: Cid,
+    pub root_cid: String,
     pub version: u64,
     #[serde(default)]
     pub children: Vec<NamespaceEntry>,
@@ -354,7 +316,7 @@ pub struct NamespaceEntry {
 
 #[derive(Debug, Deserialize)]
 pub struct ObjectStatus {
-    pub root_cid: Cid,
+    pub root_cid: String,
     pub state: String,
     pub size: u64,
     pub chunk_count: usize,
@@ -363,7 +325,7 @@ pub struct ObjectStatus {
 
 #[derive(Debug, Deserialize)]
 pub struct ReplicaInfo {
-    pub chunk_cid: Cid,
+    pub chunk_cid: String,
     pub status: String,
     pub nodes: Vec<String>,
 }
