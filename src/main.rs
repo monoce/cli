@@ -22,6 +22,8 @@ enum Commands {
         path: String,
         #[arg(long, help = "Target namespace path")]
         name: Option<String>,
+        #[arg(short = 'r', long, default_value = "1", help = "Replication factor")]
+        replication_factor: u32,
     },
     Get {
         #[arg(help = "CID or namespace path")]
@@ -41,6 +43,26 @@ enum Commands {
         cid: String,
     },
     Cluster,
+    /// Issue API tokens. Requires the gateway's MONOCE_AUTH_SECRET.
+    Token {
+        #[command(subcommand)]
+        action: TokenCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommands {
+    /// Mint a bearer token and print it to stdout.
+    Generate {
+        #[arg(long, help = "Token subject — matched against ACL rule subjects")]
+        subject: String,
+        #[arg(
+            long,
+            default_value = "3600",
+            help = "Lifetime in seconds before the token expires"
+        )]
+        ttl: u64,
+    },
 }
 
 #[tokio::main]
@@ -50,8 +72,8 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     
     match cli.command {
-        Commands::Put { path, name } => {
-            commands::put(&cli.endpoint, &path, name.as_deref()).await?;
+        Commands::Put { path, name, replication_factor } => {
+            commands::put(&cli.endpoint, &path, name.as_deref(), replication_factor).await?;
         }
         Commands::Get { target, output } => {
             commands::get(&cli.endpoint, &target, output.as_deref()).await?;
@@ -68,6 +90,11 @@ async fn main() -> anyhow::Result<()> {
         Commands::Cluster => {
             commands::cluster(&cli.endpoint).await?;
         }
+        Commands::Token { action } => match action {
+            TokenCommands::Generate { subject, ttl } => {
+                commands::token_generate(&subject, ttl)?;
+            }
+        },
     }
 
     Ok(())
