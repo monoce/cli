@@ -96,6 +96,17 @@ fn check_node_status(response: reqwest::Response) -> Result<reqwest::Response> {
             response.url()
         )));
     }
+    // Nodes have no ACL and never 403 today, but this path can reach the
+    // gateway (see `targets_gateway`), and a raw reqwest error string would
+    // hide an ACL problem behind "HTTP status client error".
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        return Err(Error::Token(format!(
+            "authorization failed (HTTP 403) for {} — the credential is valid \
+             but its subject is not permitted this operation. Check the \
+             MONOCE_ACL_FILE rules for the token's subject",
+            response.url()
+        )));
+    }
     response.error_for_status().map_err(map_reqwest_err)
 }
 
@@ -192,6 +203,32 @@ impl MonoceClient {
         Ok(response)
     }
 
+    /// True when a "node address" actually names the gateway itself.
+    ///
+    /// The gateway advertises its own `self_url` as a chunk location in two
+    /// real situations: `create_session` falls back to it when placement yields
+    /// nothing (single-node mode, empty registry), and `chunk_locations_for`
+    /// appends it for any chunk the gateway holds locally — which is every
+    /// dashboard upload. Those addresses reach `upload_chunk`/`download_chunk`
+    /// like any other.
+    ///
+    /// They must keep using the **gateway** credential. Sending the node token
+    /// (or nothing) to the gateway is a 401 against a secured gateway, which
+    /// would break single-node mode and dashboard-uploaded chunks outright —
+    /// both of which worked before the client was split. Neither integration
+    /// script covers it: both run three online storage nodes, so `self_url`
+    /// never appears in a placement.
+    fn targets_gateway(&self, node_addr: &str) -> bool {
+        fn authority(s: &str) -> &str {
+            let s = s
+                .strip_prefix("http://")
+                .or_else(|| s.strip_prefix("https://"))
+                .unwrap_or(s);
+            s.split('/').next().unwrap_or(s)
+        }
+        authority(node_addr).eq_ignore_ascii_case(authority(&self.endpoint))
+    }
+
     pub async fn upload_chunk(&self, cid: &Cid, data: &[u8], node_addr: &str) -> Result<()> {
         let url = if node_addr.starts_with("http://") || node_addr.starts_with("https://") {
             format!("{}/api/v1/chunks/{}", node_addr, cid.to_hex())
@@ -199,8 +236,12 @@ impl MonoceClient {
             format!("http://{}/api/v1/chunks/{}", node_addr, cid.to_hex())
         };
 
-        self.send_to_node(self.node_http.put(&url).body(data.to_vec()))
-            .await?;
+        if self.targets_gateway(node_addr) {
+            self.send(self.http.put(&url).body(data.to_vec())).await?;
+        } else {
+            self.send_to_node(self.node_http.put(&url).body(data.to_vec()))
+                .await?;
+        }
 
         // Register chunk location with gateway
         self.register_chunk_location(&cid.to_hex(), node_addr).await?;
@@ -331,12 +372,16 @@ impl MonoceClient {
             format!("http://{}/api/v1/chunks/{}", node_addr, cid)
         };
 
-        let response = self
-            .send_to_node(self.node_http.get(&url))
-            .await?
-            .bytes()
-            .await
-            .map_err(map_reqwest_err)?;
+        // See `targets_gateway`: a locally-held chunk's only location can be the
+        // gateway itself, and that fetch needs the gateway credential.
+        let response = if self.targets_gateway(node_addr) {
+            self.send(self.http.get(&url)).await?
+        } else {
+            self.send_to_node(self.node_http.get(&url)).await?
+        }
+        .bytes()
+        .await
+        .map_err(map_reqwest_err)?;
 
         Ok(response)
     }
@@ -450,6 +495,35 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    /// A chunk location naming the gateway must be recognised as such, whatever
+    /// spelling it arrives in.
+    ///
+    /// The gateway really does advertise itself as a chunk location — from
+    /// `create_session`'s placement fallback and from `chunk_locations_for` for
+    /// locally-held chunks — and those addresses reach `upload_chunk` /
+    /// `download_chunk`. Sending the tokenless node client there 401s against a
+    /// secured gateway, breaking single-node mode and every dashboard-uploaded
+    /// chunk. Neither integration script covers it: both run three online
+    /// storage nodes, so `self_url` never lands in a placement.
+    #[test]
+    fn addresses_naming_the_gateway_are_routed_to_the_gateway_client() {
+        let client = MonoceClient::with_tokens(
+            "http://127.0.0.1:8080".to_string(),
+            Some(GATEWAY_TOKEN),
+            None,
+        );
+
+        assert!(client.targets_gateway("http://127.0.0.1:8080"));
+        assert!(client.targets_gateway("127.0.0.1:8080"));
+        assert!(client.targets_gateway("http://127.0.0.1:8080/"));
+
+        // A real storage node must still go to the tokenless client — that
+        // separation is the whole point of the split.
+        assert!(!client.targets_gateway("http://127.0.0.1:9001"));
+        assert!(!client.targets_gateway("127.0.0.1:9001"));
+        assert!(!client.targets_gateway("http://evil.example:8080"));
+    }
 
     /// Obviously-fake credentials. Never real ones, in any test.
     const GATEWAY_TOKEN: &str = "gateway.token.value";
