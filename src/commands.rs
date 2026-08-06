@@ -121,6 +121,11 @@ pub async fn put(endpoint: &str, path: &str, name: Option<&str>, replication_fac
     Ok(())
 }
 
+/// Returns true when `data` hashes to `expected` under the chunk codec.
+fn chunk_matches_cid(data: &[u8], expected: &Cid) -> bool {
+    &Cid::from_bytes(data, Codec::Chunk) == expected
+}
+
 pub async fn get(endpoint: &str, target: &str, output: Option<&str>) -> Result<()> {
     let client = MonoceClient::new(endpoint.to_string());
 
@@ -162,6 +167,7 @@ pub async fn get(endpoint: &str, target: &str, output: Option<&str>) -> Result<(
             .map(|(i, chunk_ref)| {
                 let client = MonoceClient::new(endpoint.to_string());
                 let chunk_cid_hex = chunk_ref.chunk_cid.to_hex();
+                let expected_cid = chunk_ref.chunk_cid.clone();
                 async move {
                     let locations = client
                         .get_chunk_locations(&chunk_cid_hex)
@@ -172,15 +178,39 @@ pub async fn get(endpoint: &str, target: &str, output: Option<&str>) -> Result<(
                         anyhow::bail!("no nodes available for chunk {}", chunk_cid_hex);
                     }
 
+                    let mut had_corruption = false;
                     for node_addr in &locations {
                         match client.download_chunk(&chunk_cid_hex, node_addr).await {
-                            Ok(data) => return Ok((i, data)),
+                            Ok(data) => {
+                                // Content addressing means we can prove the bytes
+                                // are the ones we asked for. A node that serves
+                                // wrong or corrupted bytes is treated exactly
+                                // like an unreachable one: try the next replica.
+                                if !chunk_matches_cid(&data, &expected_cid) {
+                                    had_corruption = true;
+                                    eprintln!(
+                                        "Warning: chunk {} from {} failed CID verification (got {})",
+                                        chunk_cid_hex,
+                                        node_addr,
+                                        Cid::from_bytes(&data, Codec::Chunk).to_hex()
+                                    );
+                                    continue;
+                                }
+                                return Ok((i, data));
+                            }
                             Err(e) => {
                                 eprintln!("Warning: failed to download from {}: {}", node_addr, e);
                             }
                         }
                     }
 
+                    if had_corruption {
+                        anyhow::bail!(
+                            "chunk {} failed CID verification on every replica that responded — \
+                             data corruption or a misbehaving node",
+                            chunk_cid_hex
+                        );
+                    }
                     anyhow::bail!("failed to download chunk {} from any node", chunk_cid_hex)
                 }
             })
@@ -310,4 +340,27 @@ pub async fn cluster(endpoint: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_matches_cid_accepts_correct_bytes() {
+        let cid = Cid::from_bytes(b"hello", Codec::Chunk);
+        assert!(chunk_matches_cid(b"hello", &cid));
+    }
+
+    #[test]
+    fn chunk_matches_cid_rejects_corrupted_bytes() {
+        let cid = Cid::from_bytes(b"hello", Codec::Chunk);
+        assert!(!chunk_matches_cid(b"hellp", &cid));
+    }
+
+    #[test]
+    fn chunk_matches_cid_rejects_truncated_bytes() {
+        let cid = Cid::from_bytes(b"hello", Codec::Chunk);
+        assert!(!chunk_matches_cid(b"hell", &cid));
+    }
 }
