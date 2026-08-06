@@ -3,7 +3,19 @@ use serde::{Deserialize, Serialize};
 
 pub struct MonoceClient {
     endpoint: String,
+    /// Gateway calls. Carries the `MONOCE_AUTH_TOKEN` credential as a default
+    /// header, so every gateway request — including ones added later — has it.
     http: reqwest::Client,
+    /// Storage-node calls. Deliberately has **no** default `Authorization`
+    /// header: node addresses come back from the gateway and are registrable by
+    /// anyone who can reach `POST /api/v1/chunks/{cid}/locations`, so a default
+    /// header would hand the operator's gateway credential to whatever host an
+    /// attacker registered.
+    node_http: reqwest::Client,
+    /// Credential presented to storage nodes, attached per request rather than
+    /// as a default header. Sourced from [`NODE_AUTH_TOKEN_ENV`] only — never
+    /// from the gateway token — so enabling it is an explicit operator choice.
+    node_token: Option<reqwest::header::HeaderValue>,
 }
 
 fn map_reqwest_err(e: reqwest::Error) -> Error {
@@ -12,6 +24,39 @@ fn map_reqwest_err(e: reqwest::Error) -> Error {
 
 /// Environment variable carrying the bearer token for a secured gateway.
 pub const AUTH_TOKEN_ENV: &str = "MONOCE_AUTH_TOKEN";
+
+/// Environment variable carrying the bearer token presented to **storage
+/// nodes** for direct chunk PUT/GET.
+///
+/// Kept separate from [`AUTH_TOKEN_ENV`] on purpose. Chunk transfers go
+/// straight to node addresses the gateway hands back, and those addresses are
+/// attacker-registrable, so the gateway credential must never be sent to one.
+/// Unset means node requests are anonymous, which is correct against a node
+/// running without `MONOCE_AUTH_SECRET`.
+pub const NODE_AUTH_TOKEN_ENV: &str = "MONOCE_NODE_AUTH_TOKEN";
+
+/// Builds an `Authorization: Bearer <token>` value, or `None` when the token is
+/// absent or unusable as a header.
+fn bearer_header(token: Option<&str>, env_name: &str) -> Option<reqwest::header::HeaderValue> {
+    let token = token.map(str::trim).filter(|t| !t.is_empty())?;
+    match reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
+        Ok(mut value) => {
+            // Keeps the credential out of reqwest's debug output.
+            value.set_sensitive(true);
+            Some(value)
+        }
+        // A token with control characters cannot be sent at all; saying so
+        // beats silently making unauthenticated requests that 401 further
+        // downstream.
+        Err(_) => {
+            eprintln!(
+                "Warning: {env_name} is not a valid HTTP header value and was \
+                 ignored; requests will be unauthenticated"
+            );
+            None
+        }
+    }
+}
 
 /// Turns an authentication or authorization status into an actionable message.
 ///
@@ -35,45 +80,94 @@ fn check_status(response: reqwest::Response) -> Result<reqwest::Response> {
     }
 }
 
+/// Same idea for chunk transfers, which go to a storage node rather than the
+/// gateway and therefore need a different variable named in the message.
+/// Pointing an operator at `MONOCE_AUTH_TOKEN` here would be actively wrong —
+/// setting it changes nothing about node requests.
+fn check_node_status(response: reqwest::Response) -> Result<reqwest::Response> {
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(Error::Token(format!(
+            "authentication failed (HTTP 401) for storage node {} — the node \
+             was started with MONOCE_AUTH_SECRET, so chunk transfers need a \
+             credential. Set {NODE_AUTH_TOKEN_ENV} (deliberately separate from \
+             {AUTH_TOKEN_ENV}, which is never sent to nodes); mint one with \
+             `monoce token generate --subject <name>` using the node's \
+             MONOCE_AUTH_SECRET",
+            response.url()
+        )));
+    }
+    response.error_for_status().map_err(map_reqwest_err)
+}
+
 impl MonoceClient {
     pub fn new(endpoint: String) -> Self {
-        // The token is attached once, as a default header, so every request —
-        // including ones added later — carries it. Storage nodes ignore the
-        // header; they are inside the same trust boundary as the gateway.
-        let mut headers = reqwest::header::HeaderMap::new();
-        let token = std::env::var(AUTH_TOKEN_ENV).unwrap_or_default();
-        if !token.trim().is_empty() {
-            match reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim())) {
-                Ok(mut value) => {
-                    // Keeps the credential out of reqwest's debug output.
-                    value.set_sensitive(true);
-                    headers.insert(reqwest::header::AUTHORIZATION, value);
-                }
-                // A token with control characters cannot be sent at all; saying
-                // so beats silently making unauthenticated requests that 401
-                // further downstream.
-                Err(_) => {
-                    eprintln!(
-                        "Warning: {AUTH_TOKEN_ENV} is not a valid HTTP header value and \
-                         was ignored; requests will be unauthenticated"
-                    );
-                }
-            }
-        }
-
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .default_headers(headers)
-            .build()
-            .expect("failed to build HTTP client");
-        Self { endpoint, http }
+        Self::with_tokens(
+            endpoint,
+            std::env::var(AUTH_TOKEN_ENV).ok().as_deref(),
+            std::env::var(NODE_AUTH_TOKEN_ENV).ok().as_deref(),
+        )
     }
 
-    /// Sends a request, mapping transport and error statuses to `Error`.
+    /// Constructs a client with the credentials given explicitly rather than
+    /// read from the environment. Exists so the token-routing behaviour is
+    /// testable without mutating process-global env vars.
+    pub fn with_tokens(
+        endpoint: String,
+        gateway_token: Option<&str>,
+        node_token: Option<&str>,
+    ) -> Self {
+        // The gateway token is a default header, so every gateway request —
+        // including ones added later — carries it.
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(value) = bearer_header(gateway_token, AUTH_TOKEN_ENV) {
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+
+        let build = |headers: reqwest::header::HeaderMap| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .default_headers(headers)
+                .build()
+                .expect("failed to build HTTP client")
+        };
+
+        Self {
+            endpoint,
+            http: build(headers),
+            // Empty default headers: nothing may leak to a node address by
+            // default.
+            node_http: build(reqwest::header::HeaderMap::new()),
+            node_token: bearer_header(node_token, NODE_AUTH_TOKEN_ENV),
+        }
+    }
+
+    /// Attaches the node credential, when one is configured, to a request bound
+    /// for a storage node.
+    fn with_node_auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.node_token {
+            Some(value) => request.header(reqwest::header::AUTHORIZATION, value.clone()),
+            None => request,
+        }
+    }
+
+    /// Sends a request to the gateway, mapping transport and error statuses to
+    /// `Error`.
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let response = request.send().await.map_err(map_reqwest_err)?;
         check_status(response)
+    }
+
+    /// Sends a request to a storage node, attaching the node credential if one
+    /// is configured. Always goes through `node_http`, so the gateway token
+    /// cannot ride along.
+    async fn send_to_node(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let response = self
+            .with_node_auth(request)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+        check_node_status(response)
     }
 
     pub async fn allocate_chunks(&self, chunks: &[(Cid, u64)], replication_factor: u32) -> Result<AllocationResponse> {
@@ -105,7 +199,8 @@ impl MonoceClient {
             format!("http://{}/api/v1/chunks/{}", node_addr, cid.to_hex())
         };
 
-        self.send(self.http.put(&url).body(data.to_vec())).await?;
+        self.send_to_node(self.node_http.put(&url).body(data.to_vec()))
+            .await?;
 
         // Register chunk location with gateway
         self.register_chunk_location(&cid.to_hex(), node_addr).await?;
@@ -237,7 +332,7 @@ impl MonoceClient {
         };
 
         let response = self
-            .send(self.http.get(&url))
+            .send_to_node(self.node_http.get(&url))
             .await?
             .bytes()
             .await
@@ -353,6 +448,108 @@ pub struct MemberInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Obviously-fake credentials. Never real ones, in any test.
+    const GATEWAY_TOKEN: &str = "gateway.token.value";
+    const NODE_TOKEN: &str = "node.token.value";
+
+    /// Serves exactly one HTTP request on an ephemeral port and returns its
+    /// request head. A raw socket rather than a mock so the assertion is about
+    /// bytes actually put on the wire — the point of the split is what does and
+    /// does not leave the process.
+    fn capture_one_request() -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            // Read only up to the end of the headers; the body (if any) is
+            // irrelevant and reading it would block on a request without one.
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => head.push(byte[0]),
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]");
+            let _ = stream.flush();
+            String::from_utf8_lossy(&head).to_ascii_lowercase()
+        });
+        (addr, handle)
+    }
+
+    /// The core of plan 014: a node address can be registered by anyone, so the
+    /// gateway credential must never be sent to one.
+    #[tokio::test]
+    async fn gateway_token_is_never_sent_to_a_node() {
+        let (node_addr, handle) = capture_one_request();
+        let client = MonoceClient::with_tokens(
+            "http://gateway.invalid".to_string(),
+            Some(GATEWAY_TOKEN),
+            None,
+        );
+        let _ = client.download_chunk(&"ab".repeat(32), &node_addr).await;
+
+        let head = tokio::task::spawn_blocking(move || handle.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            !head.contains("authorization"),
+            "a node request must carry no Authorization header, got:\n{head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_token_is_sent_when_configured() {
+        let (node_addr, handle) = capture_one_request();
+        let client = MonoceClient::with_tokens(
+            "http://gateway.invalid".to_string(),
+            Some(GATEWAY_TOKEN),
+            Some(NODE_TOKEN),
+        );
+        let _ = client.download_chunk(&"ab".repeat(32), &node_addr).await;
+
+        let head = tokio::task::spawn_blocking(move || handle.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            head.contains(&format!("authorization: bearer {NODE_TOKEN}")),
+            "the node credential must be presented, got:\n{head}"
+        );
+        assert!(
+            !head.contains(GATEWAY_TOKEN),
+            "the gateway credential must not appear in a node request, got:\n{head}"
+        );
+    }
+
+    /// The other half: splitting the clients must not have stopped the gateway
+    /// client from authenticating.
+    #[tokio::test]
+    async fn gateway_requests_still_carry_the_gateway_token() {
+        let (gateway_addr, handle) = capture_one_request();
+        let client = MonoceClient::with_tokens(gateway_addr, Some(GATEWAY_TOKEN), Some(NODE_TOKEN));
+        let _ = client.get_chunk_locations(&"ab".repeat(32)).await;
+
+        let head = tokio::task::spawn_blocking(move || handle.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            head.contains(&format!("authorization: bearer {GATEWAY_TOKEN}")),
+            "gateway requests must still authenticate, got:\n{head}"
+        );
+    }
+
+    #[test]
+    fn blank_and_unusable_tokens_yield_no_header() {
+        assert!(bearer_header(None, AUTH_TOKEN_ENV).is_none());
+        assert!(bearer_header(Some("   "), AUTH_TOKEN_ENV).is_none());
+        // A newline cannot be encoded in a header value.
+        assert!(bearer_header(Some("bad\nvalue"), AUTH_TOKEN_ENV).is_none());
+        assert!(bearer_header(Some("good.token"), AUTH_TOKEN_ENV).is_some());
+    }
 
     /// Guards the wire contract with `monoce-gateway`'s `ClusterInfo`: the
     /// gateway emits `leader_id`, and a mismatch here deserialises to `None`
