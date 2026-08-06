@@ -12,10 +12,12 @@ fn map_reqwest_err(e: reqwest::Error) -> Error {
 
 impl MonoceClient {
     pub fn new(endpoint: String) -> Self {
-        Self {
-            endpoint,
-            http: reqwest::Client::new(),
-        }
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("failed to build HTTP client");
+        Self { endpoint, http }
     }
 
     pub async fn allocate_chunks(&self, chunks: &[(Cid, u64)], replication_factor: u32) -> Result<AllocationResponse> {
@@ -79,6 +81,21 @@ impl MonoceClient {
         self.http
             .post(&url)
             .json(&serde_json::json!({"node_address": node_address}))
+            .send()
+            .await
+            .map_err(map_reqwest_err)?
+            .error_for_status()
+            .map_err(map_reqwest_err)?;
+
+        Ok(())
+    }
+
+    pub async fn upload_manifest(&self, cid: &Cid, data: &[u8]) -> Result<()> {
+        let url = format!("{}/api/v1/chunks/{}", self.endpoint, cid.to_hex());
+
+        self.http
+            .put(&url)
+            .body(data.to_vec())
             .send()
             .await
             .map_err(map_reqwest_err)?
@@ -354,6 +371,10 @@ pub struct ReplicaInfo {
 #[derive(Debug, Deserialize)]
 pub struct ClusterInfo {
     pub cluster_id: String,
+    /// Gateway serialises this as `leader_id`; it must stay renamed to match or
+    /// the field silently deserialises to `None` and the CLI prints "(none)"
+    /// even when a leader is present.
+    #[serde(rename = "leader_id")]
     pub leader: Option<String>,
     pub members: Vec<MemberInfo>,
     pub term: u64,
@@ -365,4 +386,46 @@ pub struct MemberInfo {
     pub address: String,
     pub role: String,
     pub state: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Guards the wire contract with `monoce-gateway`'s `ClusterInfo`: the
+    /// gateway emits `leader_id`, and a mismatch here deserialises to `None`
+    /// instead of failing, so only an end-to-end payload catches it.
+    #[test]
+    fn cluster_info_parses_gateway_payload() {
+        let payload = r#"{
+            "cluster_id": "cluster-1",
+            "term": 1,
+            "leader_id": "gateway-1",
+            "members": [
+                {
+                    "node_id": "gateway-1",
+                    "address": "http://127.0.0.1:18080",
+                    "role": "leader",
+                    "state": "healthy",
+                    "is_leader": true
+                },
+                {
+                    "node_id": "node-1",
+                    "address": "http://127.0.0.1:9001",
+                    "role": "storage",
+                    "state": "offline",
+                    "is_leader": false
+                }
+            ]
+        }"#;
+
+        let info: ClusterInfo = serde_json::from_str(payload).expect("gateway payload must parse");
+
+        assert_eq!(info.leader.as_deref(), Some("gateway-1"));
+        assert_eq!(info.cluster_id, "cluster-1");
+        assert_eq!(info.term, 1);
+        assert_eq!(info.members.len(), 2);
+        assert_eq!(info.members[0].address, "http://127.0.0.1:18080");
+        assert_eq!(info.members[1].state, "offline");
+    }
 }

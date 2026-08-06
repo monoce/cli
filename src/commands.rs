@@ -95,12 +95,12 @@ pub async fn put(endpoint: &str, path: &str, name: Option<&str>, replication_fac
     let manifest_bytes = serde_json::to_vec(&manifest)?;
     let root_cid = Cid::from_bytes(&manifest_bytes, Codec::Manifest);
 
-    // Upload manifest as a chunk
+    // Upload manifest to gateway
     println!("Uploading manifest...");
     client
-        .upload_chunk(&root_cid, &manifest_bytes, &endpoint)
+        .upload_manifest(&root_cid, &manifest_bytes)
         .await
-        .context("failed to upload manifest chunk")?;
+        .context("failed to upload manifest")?;
 
     let commit_resp = client
         .commit(allocation.session_id, root_cid.clone(), manifest)
@@ -154,41 +154,54 @@ pub async fn get(endpoint: &str, target: &str, output: Option<&str>) -> Result<(
 
     println!("Downloading chunks...");
 
-    for (i, chunk_ref) in manifest.chunks.iter().enumerate() {
-        let chunk_cid_hex = chunk_ref.chunk_cid.to_hex();
-        let locations = client
-            .get_chunk_locations(&chunk_cid_hex)
-            .await
-            .context("failed to get chunk locations")?;
+    let total_chunks = manifest.chunks.len();
 
-        if locations.is_empty() {
-            anyhow::bail!("no nodes available for chunk {}", chunk_cid_hex);
-        }
+    // Download chunks in parallel, preserving index for ordered reassembly
+    let download_results: Vec<Result<(usize, bytes::Bytes), anyhow::Error>> =
+        stream::iter(manifest.chunks.iter().enumerate())
+            .map(|(i, chunk_ref)| {
+                let client = MonoceClient::new(endpoint.to_string());
+                let chunk_cid_hex = chunk_ref.chunk_cid.to_hex();
+                async move {
+                    let locations = client
+                        .get_chunk_locations(&chunk_cid_hex)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("failed to get locations for {}: {}", chunk_cid_hex, e))?;
 
-        let mut downloaded = false;
-        for node_addr in &locations {
-            match client.download_chunk(&chunk_cid_hex, node_addr).await {
-                Ok(data) => {
-                    writer.write_all(&data)?;
-                    downloaded = true;
-                    break;
+                    if locations.is_empty() {
+                        anyhow::bail!("no nodes available for chunk {}", chunk_cid_hex);
+                    }
+
+                    for node_addr in &locations {
+                        match client.download_chunk(&chunk_cid_hex, node_addr).await {
+                            Ok(data) => return Ok((i, data)),
+                            Err(e) => {
+                                eprintln!("Warning: failed to download from {}: {}", node_addr, e);
+                            }
+                        }
+                    }
+
+                    anyhow::bail!("failed to download chunk {} from any node", chunk_cid_hex)
                 }
-                Err(e) => {
-                    eprintln!("Warning: failed to download from {}: {}", node_addr, e);
-                }
-            }
-        }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
 
-        if !downloaded {
-            anyhow::bail!("failed to download chunk {} from any node", chunk_cid_hex);
-        }
+    // Sort by index and write in order
+    let mut chunks: Vec<(usize, bytes::Bytes)> = Vec::with_capacity(total_chunks);
+    for result in download_results {
+        chunks.push(result.context("chunk download failed")?);
+    }
+    chunks.sort_by_key(|(i, _)| *i);
 
-        print!("\r  [{}/{}] chunks", i + 1, manifest.chunks.len());
-        std::io::stdout().flush()?;
+    for (_, data) in &chunks {
+        writer.write_all(data)?;
     }
 
     writer.flush()?;
-    println!("\nSaved to {}", output_path);
+    println!("  [{}/{}] chunks", total_chunks, total_chunks);
+    println!("Saved to {}", output_path);
 
     Ok(())
 }
